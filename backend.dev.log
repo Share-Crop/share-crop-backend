@@ -1,0 +1,7 @@
+
+> backend@1.0.0 start
+> node index.js
+
+[dotenv@17.2.2] injecting env (19) from .env -- tip: ⚙️  specify custom .env file path with { path: '/custom/path/.env' }
+Backend listening at http://localhost:5050
+[expirePendingOrders] skipped — AUTO_ACCEPT_ORDERS is enabled (orders confirm on create).

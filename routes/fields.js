@@ -327,7 +327,8 @@ router.get('/all', async (req, res) => {
       return res.status(401).json({ error: 'Unauthorized', message: 'Authentication required' });
     }
 
-    // Same occupied_total_m2 rules as GET /:id/occupancy (non-cancelled orders.quantity per field).
+    // Same occupied_total_m2 rules as GET /:id/occupancy:
+    // active buyer orders + active farmer rentals.
     const result = await pool.query(
       `SELECT inner_f.*,
               COALESCE(order_occ.occupied_total_m2, 0)::numeric AS occupied_total_m2
@@ -358,10 +359,19 @@ router.get('/all', async (req, res) => {
            )
        ) inner_f
        LEFT JOIN (
-         SELECT o.field_id,
-                COALESCE(SUM(CASE WHEN LOWER(COALESCE(o.status, '')) IN ('pending', 'active') THEN o.quantity ELSE 0 END), 0)::numeric AS occupied_total_m2
-         FROM orders o
-         GROUP BY o.field_id
+         SELECT occ.field_id,
+                COALESCE(SUM(occ.area_m2), 0)::numeric AS occupied_total_m2
+         FROM (
+           SELECT o.field_id, o.quantity::numeric AS area_m2
+           FROM orders o
+           WHERE LOWER(COALESCE(o.status, '')) IN ('pending', 'active')
+           UNION ALL
+           SELECT rf.field_id, COALESCE(rf.area_rented, 0)::numeric AS area_m2
+           FROM rented_fields rf
+           WHERE LOWER(COALESCE(rf.status, 'active')) = 'active'
+             AND (rf.end_date IS NULL OR rf.end_date >= CURRENT_DATE)
+         ) occ
+         GROUP BY occ.field_id
        ) order_occ ON order_occ.field_id = inner_f.id`,
       [user.id]
     );
@@ -431,8 +441,19 @@ router.get('/public', async (req, res) => {
          (SELECT COALESCE(json_agg(fi.image_url ORDER BY fi.sort_order), '[]'::json)
           FROM field_images fi WHERE fi.field_id = f.id) AS gallery_images,
          u.name AS farmer_name,
-         (SELECT COALESCE(SUM(CASE WHEN LOWER(COALESCE(o.status, '')) IN ('pending', 'active') THEN o.quantity ELSE 0 END), 0)::numeric
-          FROM orders o WHERE o.field_id = f.id) AS occupied_total_m2
+         (SELECT COALESCE(SUM(occ.area_m2), 0)::numeric
+          FROM (
+            SELECT o.quantity::numeric AS area_m2
+            FROM orders o
+            WHERE o.field_id = f.id
+              AND LOWER(COALESCE(o.status, '')) IN ('pending', 'active')
+            UNION ALL
+            SELECT COALESCE(rf.area_rented, 0)::numeric AS area_m2
+            FROM rented_fields rf
+            WHERE rf.field_id = f.id
+              AND LOWER(COALESCE(rf.status, 'active')) = 'active'
+              AND (rf.end_date IS NULL OR rf.end_date >= CURRENT_DATE)
+          ) occ) AS occupied_total_m2
        FROM fields f
        LEFT JOIN users u ON f.owner_id = u.id
        WHERE 
@@ -553,6 +574,12 @@ router.post('/:id/reviews', async (req, res) => {
 router.get('/:id/occupancy', async (req, res) => {
   try {
     const { id } = req.params;
+    const selectedHarvestDate = req.query.selected_harvest_date
+      ? normalizeHarvestDateKey(req.query.selected_harvest_date)
+      : null;
+    if (selectedHarvestDate && !/^\d{4}-\d{2}-\d{2}$/.test(selectedHarvestDate)) {
+      return res.status(400).json({ error: 'selected_harvest_date must be YYYY-MM-DD' });
+    }
     const field = await pool.query(
       'SELECT id, total_area, total_area_m2, area_m2 FROM fields WHERE id = $1',
       [id]
@@ -565,11 +592,30 @@ router.get('/:id/occupancy', async (req, res) => {
     const uid = req.user && req.user.id ? req.user.id : null;
     const occ = await pool.query(
       `SELECT
-         COALESCE(SUM(CASE WHEN LOWER(COALESCE(o.status, '')) IN ('pending', 'active') THEN o.quantity ELSE 0 END), 0)::numeric AS occupied_total,
-         COALESCE(SUM(CASE WHEN LOWER(COALESCE(o.status, '')) IN ('pending', 'active') AND $2::uuid IS NOT NULL AND o.buyer_id = $2 THEN o.quantity ELSE 0 END), 0)::numeric AS my_m2
-       FROM orders o
-       WHERE o.field_id = $1`,
-      [id, uid]
+         COALESCE(SUM(src.area_m2), 0)::numeric AS occupied_total,
+         COALESCE(SUM(CASE WHEN src.is_mine THEN src.area_m2 ELSE 0 END), 0)::numeric AS my_m2
+       FROM (
+         SELECT
+           o.quantity::numeric AS area_m2,
+           ($2::uuid IS NOT NULL AND o.buyer_id = $2) AS is_mine
+         FROM orders o
+         WHERE o.field_id = $1
+           AND LOWER(COALESCE(o.status, '')) IN ('pending', 'active')
+           AND (
+             $3::text IS NULL
+             OR LEFT(BTRIM(o.selected_harvest_date::text), 10) = $3::text
+           )
+         UNION ALL
+         SELECT
+           COALESCE(rf.area_rented, 0)::numeric AS area_m2,
+           ($2::uuid IS NOT NULL AND rf.renter_id = $2) AS is_mine
+         FROM rented_fields rf
+         WHERE rf.field_id = $1
+           AND LOWER(COALESCE(rf.status, 'active')) = 'active'
+           AND (rf.end_date IS NULL OR rf.end_date >= CURRENT_DATE)
+           AND $3::text IS NULL
+      ) src`,
+      [id, uid, selectedHarvestDate]
     );
     let occupied_total = parseFloat(occ.rows[0].occupied_total) || 0;
     const my_m2 = parseFloat(occ.rows[0].my_m2) || 0;
@@ -583,6 +629,7 @@ router.get('/:id/occupancy', async (req, res) => {
       my_rented_m2: my_m2,
       others_rented_m2: others_m2,
       available_m2: avail,
+      selected_harvest_date: selectedHarvestDate,
     });
   } catch (err) {
     console.error(err);
@@ -823,7 +870,6 @@ router.post('/', async (req, res) => {
       retail_price,
       virtual_production_rate,
       virtual_cost_per_unit,
-      app_fees,
       potential_income,
       user_virtual_rent,
       shipping_scope,
@@ -904,7 +950,6 @@ router.post('/', async (req, res) => {
     const numericRetailPrice = retail_price ? parseFloat(retail_price) : null;
     const numericVirtualProd = virtual_production_rate ? parseFloat(virtual_production_rate) : null;
     const numericVirtualCost = virtual_cost_per_unit ? parseFloat(virtual_cost_per_unit) : null;
-    const numericAppFees = app_fees ? parseFloat(app_fees) : null;
     const numericPotentialIncome = potential_income ? parseFloat(potential_income) : null;
     const numericUserRent = user_virtual_rent ? parseFloat(user_virtual_rent) : null;
     const numericRentPrice = rent_price_per_month != null && rent_price_per_month !== '' ? parseFloat(rent_price_per_month) : null;
@@ -981,7 +1026,7 @@ router.post('/', async (req, res) => {
         estimatedDeliveryYmdFinal,
         numericEstimatedDeliveryDays,
         availBuy, availRentVal, numericRentPrice, rentMonthly, rentQuarterly, rentYearly,
-        numericTotalProduction, totalProdUnitNorm, numericDistributionPrice, numericRetailPrice, numericVirtualProd, numericVirtualCost, numericAppFees, numericPotentialIncome, numericUserRent
+        numericTotalProduction, totalProdUnitNorm, numericDistributionPrice, numericRetailPrice, numericVirtualProd, numericVirtualCost, null, numericPotentialIncome, numericUserRent
         , numericTotalAreaM2, numericAvailableAreaM2, displayUnitStored, shippingDestinationsJson, shippingScopeForInsert, shipping_pickup, shipping_delivery,
         numericQuantitySellPercent
       ]
@@ -1034,7 +1079,6 @@ function mapBodyToRow(body) {
     retailPrice: 'retail_price',
     virtualProductionRate: 'virtual_production_rate',
     virtualCostPerUnit: 'virtual_cost_per_unit',
-    appFees: 'app_fees',
     potentialIncome: 'potential_income',
     userVirtualRent: 'user_virtual_rent',
     shortDescription: 'short_description',
@@ -1050,6 +1094,76 @@ function mapBodyToRow(body) {
   return out;
 }
 
+function toComparableNumber(value) {
+  if (value == null || value === '') return null;
+  const n = typeof value === 'number' ? value : parseFloat(String(value).replace(/,/g, ''));
+  return Number.isFinite(n) ? n : null;
+}
+
+function numericFieldChanged(nextValue, existingValue) {
+  const next = toComparableNumber(nextValue);
+  const existing = toComparableNumber(existingValue);
+  if (next == null && existing == null) return false;
+  return next !== existing;
+}
+
+function normalizeHarvestDateKey(value) {
+  if (!value) return '';
+  const s = String(value).trim();
+  const match = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : s;
+}
+
+function normalizeHarvestDateEntryForLock(entry) {
+  if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+    const keepSamePriceRaw = entry.keepSamePrice ?? entry.useSamePrice;
+    const sellingPrice = toComparableNumber(
+      entry.sellingPrice ??
+      entry.customSellingPrice ??
+      entry.custom_price ??
+      entry.customPrice ??
+      entry.price
+    );
+    const keepSamePrice =
+      keepSamePriceRaw == null
+        ? sellingPrice == null
+        : !(String(keepSamePriceRaw).trim().toLowerCase() === 'false' || String(keepSamePriceRaw).trim() === '0');
+    return {
+      date: normalizeHarvestDateKey(entry.date),
+      keepSamePrice,
+      sellingPrice: keepSamePrice ? null : sellingPrice,
+    };
+  }
+  return {
+    date: normalizeHarvestDateKey(entry),
+    keepSamePrice: true,
+    sellingPrice: null,
+  };
+}
+
+function normalizeHarvestDateMap(list) {
+  const map = new Map();
+  if (!Array.isArray(list)) return map;
+  list.forEach((entry) => {
+    const normalized = normalizeHarvestDateEntryForLock(entry);
+    if (normalized.date) map.set(normalized.date, normalized);
+  });
+  return map;
+}
+
+function harvestEntryUsesSharedPrice(entry) {
+  return !entry || entry.keepSamePrice !== false || entry.sellingPrice == null;
+}
+
+function harvestEntryProtectedFieldsChanged(existingEntry, nextEntry) {
+  if (!existingEntry && !nextEntry) return false;
+  if (!existingEntry || !nextEntry) return true;
+  return (
+    harvestEntryUsesSharedPrice(existingEntry) !== harvestEntryUsesSharedPrice(nextEntry) ||
+    numericFieldChanged(nextEntry.sellingPrice, existingEntry.sellingPrice)
+  );
+}
+
 // Update a field (merges req.body with existing row so partial updates don't null out required columns)
 router.put('/:id', async (req, res) => {
   try {
@@ -1061,6 +1175,54 @@ router.put('/:id', async (req, res) => {
     const mapped = mapBodyToRow(req.body);
     const row = { ...existing.rows[0], ...mapped, ...req.body };
     const existingRow = existing.rows[0];
+    const nextHarvestDates = mapped.harvest_dates ?? req.body.harvest_dates ?? req.body.harvestDates ?? existingRow.harvest_dates;
+    const existingHarvestDateMap = normalizeHarvestDateMap(existingRow.harvest_dates);
+    const nextHarvestDateMap = normalizeHarvestDateMap(nextHarvestDates);
+
+    const attemptsPriceChange =
+      numericFieldChanged(mapped.price ?? req.body.price ?? req.body.sellingPrice, existingRow.price) ||
+      numericFieldChanged(mapped.distribution_price ?? req.body.distribution_price ?? req.body.distributionPrice, existingRow.distribution_price) ||
+      numericFieldChanged(mapped.retail_price ?? req.body.retail_price ?? req.body.retailPrice, existingRow.retail_price) ||
+      numericFieldChanged(req.body.price_per_m2 ?? req.body.pricePerM2, existingRow.price_per_m2);
+
+    const blockingOrderRes = await pool.query(
+      `SELECT id, selected_harvest_date
+         FROM orders
+        WHERE field_id = $1
+          AND LOWER(COALESCE(status, '')) NOT IN ('cancelled', 'completed')
+        ORDER BY created_at DESC`,
+      [id]
+    );
+    const blockingOrders = blockingOrderRes.rows;
+
+    if (blockingOrders.length > 0) {
+      for (const blockingOrder of blockingOrders) {
+        const orderHarvestDate = normalizeHarvestDateKey(blockingOrder.selected_harvest_date);
+        if (!orderHarvestDate) {
+          if (attemptsPriceChange) {
+            return res.status(409).json({
+              error: 'This field already has an open order without a locked harvest date. Shared price changes are locked until those orders are completed or cancelled.',
+            });
+          }
+          continue;
+        }
+
+        const existingEntry = existingHarvestDateMap.get(orderHarvestDate);
+        const nextEntry = nextHarvestDateMap.get(orderHarvestDate);
+
+        if (harvestEntryProtectedFieldsChanged(existingEntry, nextEntry)) {
+          return res.status(409).json({
+            error: `Harvest date ${orderHarvestDate} already has an open order. Its app selling price settings cannot be changed until those orders are completed or cancelled.`,
+          });
+        }
+
+        if (attemptsPriceChange && harvestEntryUsesSharedPrice(nextEntry)) {
+          return res.status(409).json({
+            error: `Harvest date ${orderHarvestDate} already has an open order and still uses the shared app selling price. Update that price only after the open orders are completed or cancelled.`,
+          });
+        }
+      }
+    }
 
     // Use existing values when merged value is null/undefined so we never violate NOT NULL
     const {
@@ -1107,7 +1269,6 @@ router.put('/:id', async (req, res) => {
       retail_price: _retail_price,
       virtual_production_rate: _virtual_production_rate,
       virtual_cost_per_unit: _virtual_cost_per_unit,
-      app_fees: _app_fees,
       potential_income: _potential_income,
       user_virtual_rent: _user_virtual_rent,
       shipping_scope: _shipping_scope,
@@ -1161,7 +1322,6 @@ router.put('/:id', async (req, res) => {
     const retail_price = _retail_price ?? existingRow.retail_price;
     const virtual_production_rate = _virtual_production_rate ?? existingRow.virtual_production_rate;
     const virtual_cost_per_unit = _virtual_cost_per_unit ?? existingRow.virtual_cost_per_unit;
-    const app_fees = _app_fees ?? existingRow.app_fees;
     const potential_income = _potential_income ?? existingRow.potential_income;
     const user_virtual_rent = _user_virtual_rent ?? existingRow.user_virtual_rent;
     const shipping_scope_merged = _shipping_scope ?? existingRow.shipping_scope;
@@ -1316,7 +1476,7 @@ router.put('/:id', async (req, res) => {
         retail_price ? parseFloat(retail_price) : null,
         virtual_production_rate ? parseFloat(virtual_production_rate) : null,
         virtual_cost_per_unit ? parseFloat(virtual_cost_per_unit) : null,
-        app_fees ? parseFloat(app_fees) : null,
+        null,
         potential_income ? parseFloat(potential_income) : null,
         user_virtual_rent ? parseFloat(user_virtual_rent) : null,
         estimated_delivery_date_val,
