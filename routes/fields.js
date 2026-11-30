@@ -605,8 +605,6 @@ router.get('/:id/occupancy', async (req, res) => {
            AND LOWER(COALESCE(o.status, '')) IN ('pending', 'active', 'shipped')
            AND (
              $3::text IS NULL
-             OR o.selected_harvest_date IS NULL
-             OR BTRIM(o.selected_harvest_date::text) = ''
              OR LEFT(BTRIM(o.selected_harvest_date::text), 10) = $3::text
            )
          UNION ALL
