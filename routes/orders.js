@@ -72,7 +72,14 @@ const farmerOrdersHarvestJoins = `
 
 const ORDER_STATUSES = ['pending', 'active', 'shipped', 'completed', 'cancelled'];
 
-async function getFieldAreaSnapshot(client, fieldId, userId = null) {
+function normalizeOrderHarvestDateKey(value) {
+    if (!value) return '';
+    const s = String(value).trim();
+    const match = s.match(/^(\d{4}-\d{2}-\d{2})/);
+    return match ? match[1] : s;
+}
+
+async function getFieldAreaSnapshot(client, fieldId, userId = null, selectedHarvestDate = null) {
     const fieldResult = await client.query(
         `SELECT id, name AS field_name, owner_id AS farmer_id, total_area, total_area_m2, area_m2
          FROM fields
@@ -85,6 +92,7 @@ async function getFieldAreaSnapshot(client, fieldId, userId = null) {
     const field = fieldResult.rows[0];
     const totalRaw = field.total_area ?? field.total_area_m2 ?? field.area_m2;
     const totalAreaM2 = totalRaw != null ? parseFloat(totalRaw) : null;
+    const harvestKey = selectedHarvestDate ? normalizeOrderHarvestDateKey(selectedHarvestDate) : null;
     const occResult = await client.query(
         `SELECT COALESCE(SUM(src.area_m2), 0)::numeric AS occupied_total_m2,
                 COALESCE(SUM(CASE WHEN src.is_mine THEN src.area_m2 ELSE 0 END), 0)::numeric AS my_area_m2
@@ -94,7 +102,13 @@ async function getFieldAreaSnapshot(client, fieldId, userId = null) {
              ($2::uuid IS NOT NULL AND o.buyer_id = $2) AS is_mine
            FROM orders o
            WHERE o.field_id = $1
-             AND LOWER(COALESCE(o.status, '')) IN ('pending', 'active')
+             AND LOWER(COALESCE(o.status, '')) IN ('pending', 'active', 'shipped')
+             AND (
+               $3::text IS NULL
+               OR o.selected_harvest_date IS NULL
+               OR BTRIM(o.selected_harvest_date::text) = ''
+               OR LEFT(BTRIM(o.selected_harvest_date::text), 10) = $3::text
+             )
            UNION ALL
            SELECT
              COALESCE(rf.area_rented, 0)::numeric AS area_m2,
@@ -103,8 +117,9 @@ async function getFieldAreaSnapshot(client, fieldId, userId = null) {
            WHERE rf.field_id = $1
              AND LOWER(COALESCE(rf.status, 'active')) = 'active'
              AND (rf.end_date IS NULL OR rf.end_date >= CURRENT_DATE)
+             AND $3::text IS NULL
          ) src`,
-        [fieldId, userId]
+        [fieldId, userId, harvestKey || null]
     );
 
     const occupiedTotalM2 = parseFloat(occResult.rows[0]?.occupied_total_m2) || 0;
@@ -113,6 +128,7 @@ async function getFieldAreaSnapshot(client, fieldId, userId = null) {
         totalAreaM2: Number.isFinite(totalAreaM2) ? totalAreaM2 : null,
         occupiedTotalM2,
         availableM2: Number.isFinite(totalAreaM2) ? Math.max(0, totalAreaM2 - occupiedTotalM2) : null,
+        selectedHarvestDate: harvestKey || null,
     };
 }
 
@@ -952,7 +968,12 @@ router.post('/', async (req, res) => {
             return res.status(400).json({ error: 'Quantity must be a positive number' });
         }
 
-        const fieldSnapshot = await getFieldAreaSnapshot(client, field_id, buyer_id);
+        const fieldSnapshot = await getFieldAreaSnapshot(
+            client,
+            field_id,
+            buyer_id,
+            selected_harvest_date || null
+        );
 
         if (!fieldSnapshot) {
             await client.query('ROLLBACK');
@@ -969,13 +990,19 @@ router.post('/', async (req, res) => {
 
         if (!(availableM2 > 0)) {
             await client.query('ROLLBACK');
-            return res.status(400).json({ error: 'This field is fully occupied. No area is left to purchase.' });
+            return res.status(400).json({
+                error: selected_harvest_date
+                    ? 'This harvest date is fully occupied. No area is left to purchase.'
+                    : 'This field is fully occupied. No area is left to purchase.',
+            });
         }
 
         if (numericQuantity > availableM2 + 1e-6) {
             await client.query('ROLLBACK');
             return res.status(400).json({
-                error: `Only ${Math.max(0, availableM2).toFixed(2)}m² is available for this field.`,
+                error: selected_harvest_date
+                    ? `Only ${Math.max(0, availableM2).toFixed(2)}m² is available for this harvest date.`
+                    : `Only ${Math.max(0, availableM2).toFixed(2)}m² is available for this field.`,
             });
         }
 

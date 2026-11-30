@@ -306,6 +306,8 @@ router.get('/', async (req, res) => {
       values.push(user.id);
     }
 
+    query += " ORDER BY created_at DESC NULLS LAST, id DESC";
+
     const result = await pool.query(query, values);
     await attachLastSeasonYield(result.rows);
     res.json(result.rows);
@@ -600,9 +602,11 @@ router.get('/:id/occupancy', async (req, res) => {
            ($2::uuid IS NOT NULL AND o.buyer_id = $2) AS is_mine
          FROM orders o
          WHERE o.field_id = $1
-           AND LOWER(COALESCE(o.status, '')) IN ('pending', 'active')
+           AND LOWER(COALESCE(o.status, '')) IN ('pending', 'active', 'shipped')
            AND (
              $3::text IS NULL
+             OR o.selected_harvest_date IS NULL
+             OR BTRIM(o.selected_harvest_date::text) = ''
              OR LEFT(BTRIM(o.selected_harvest_date::text), 10) = $3::text
            )
          UNION ALL
