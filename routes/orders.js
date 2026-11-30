@@ -20,7 +20,7 @@ const farmerOrdersBaseSelect = `
             o.total_price,
             o.status,
             o.created_at,
-            o.selected_harvest_date,
+            o.selected_harvest_date::text AS selected_harvest_date,
             o.selected_harvest_label,
             o.mode_of_shipping,
             o.notes,
@@ -574,7 +574,7 @@ router.get('/my-orders', async (req, res) => {
                     o.total_price,
                     o.status,
                     o.created_at,
-                    o.selected_harvest_date,
+                    o.selected_harvest_date::text AS selected_harvest_date,
                     o.selected_harvest_label,
                     o.mode_of_shipping,
                     o.notes,
@@ -628,7 +628,7 @@ router.get('/buyer/:buyerId', async (req, res) => {
                 o.total_price,
                 o.status,
                 o.created_at,
-                o.selected_harvest_date,
+                o.selected_harvest_date::text AS selected_harvest_date,
                 o.selected_harvest_label,
                 o.mode_of_shipping,
                 o.notes,
@@ -966,11 +966,53 @@ router.post('/', async (req, res) => {
             return res.status(400).json({ error: 'Quantity must be a positive number' });
         }
 
+        let harvestYmd = normalizeOrderHarvestDateKey(selected_harvest_date);
+        let harvestLabel =
+            selected_harvest_label == null || selected_harvest_label === ''
+                ? null
+                : String(selected_harvest_label).trim().slice(0, 200);
+
+        // Always persist calendar YYYY-MM-DD (date column). If client omitted it, use field's only harvest slot.
+        if (!harvestYmd || !/^\d{4}-\d{2}-\d{2}$/.test(harvestYmd)) {
+            const fieldHarvest = await client.query(
+                'SELECT harvest_dates FROM fields WHERE id = $1',
+                [field_id]
+            );
+            const rawDates = fieldHarvest.rows[0]?.harvest_dates;
+            const list = Array.isArray(rawDates) ? rawDates : [];
+            const normalized = list
+                .map((entry) => {
+                    if (entry && typeof entry === 'object') {
+                        return {
+                            date: normalizeOrderHarvestDateKey(entry.date),
+                            label: entry.label == null ? '' : String(entry.label),
+                        };
+                    }
+                    return { date: normalizeOrderHarvestDateKey(entry), label: '' };
+                })
+                .filter((e) => /^\d{4}-\d{2}-\d{2}$/.test(e.date));
+
+            if (normalized.length === 1) {
+                harvestYmd = normalized[0].date;
+                if (!harvestLabel) harvestLabel = normalized[0].label || null;
+            } else if (normalized.length > 1) {
+                await client.query('ROLLBACK');
+                return res.status(400).json({
+                    error: 'selected_harvest_date is required when the field has multiple harvest dates',
+                });
+            }
+        }
+
+        if (harvestYmd && !/^\d{4}-\d{2}-\d{2}$/.test(harvestYmd)) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'selected_harvest_date must be YYYY-MM-DD' });
+        }
+
         const fieldSnapshot = await getFieldAreaSnapshot(
             client,
             field_id,
             buyer_id,
-            selected_harvest_date || null
+            harvestYmd || null
         );
 
         if (!fieldSnapshot) {
@@ -989,7 +1031,7 @@ router.post('/', async (req, res) => {
         if (!(availableM2 > 0)) {
             await client.query('ROLLBACK');
             return res.status(400).json({
-                error: selected_harvest_date
+                error: harvestYmd
                     ? 'This harvest date is fully occupied. No area is left to purchase.'
                     : 'This field is fully occupied. No area is left to purchase.',
             });
@@ -998,7 +1040,7 @@ router.post('/', async (req, res) => {
         if (numericQuantity > availableM2 + 1e-6) {
             await client.query('ROLLBACK');
             return res.status(400).json({
-                error: selected_harvest_date
+                error: harvestYmd
                     ? `Only ${Math.max(0, availableM2).toFixed(2)}m² is available for this harvest date.`
                     : `Only ${Math.max(0, availableM2).toFixed(2)}m² is available for this field.`,
             });
@@ -1024,15 +1066,15 @@ router.post('/', async (req, res) => {
             `INSERT INTO orders (
                 buyer_id, field_id, quantity, total_price, status,
                 selected_harvest_date, selected_harvest_label, mode_of_shipping, notes
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+            ) VALUES ($1, $2, $3, $4, $5, $6::date, $7, $8, $9) RETURNING *`,
             [
                 buyer_id,
                 field_id,
                 numericQuantity,
                 total_price,
                 insertStatus,
-                selected_harvest_date,
-                selected_harvest_label,
+                harvestYmd || null,
+                harvestLabel,
                 mode_of_shipping,
                 notes,
             ]
