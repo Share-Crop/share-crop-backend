@@ -1082,7 +1082,7 @@ router.post('/', async (req, res) => {
             `INSERT INTO orders (
                 buyer_id, field_id, quantity, total_price, status,
                 selected_harvest_date, selected_harvest_label, mode_of_shipping, notes
-            ) VALUES ($1, $2, $3, $4, $5, $6::date, $7, $8, $9) RETURNING *`,
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
             [
                 buyer_id,
                 field_id,
