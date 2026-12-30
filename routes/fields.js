@@ -1433,6 +1433,7 @@ router.put('/:id', async (req, res) => {
       shipping_scope_val = existingRow.shipping_scope ?? 'Global';
     }
 
+    const bool = (v) => v === true || v === 'true';
     const shipping_pickup_val = bool(_shipping_pickup ?? existingRow.shipping_pickup);
     const shipping_delivery_val = bool(_shipping_delivery ?? existingRow.shipping_delivery);
 
@@ -1449,7 +1450,7 @@ router.put('/:id', async (req, res) => {
       }
     }
 
-    const bool = (v) => v === true || v === 'true';
+    // const bool = (v) => v === true || v === 'true';
     const numericRentPrice = rent_price_per_month != null && rent_price_per_month !== '' ? parseFloat(rent_price_per_month) : null;
 
     const coordinatesJson = serializeJsonbParam(coordinates);
